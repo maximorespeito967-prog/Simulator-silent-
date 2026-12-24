@@ -1,0 +1,1630 @@
+-- language: Luau, executor: Delta iOS / Xeno (mobile)
+-- ZIMO v8.2: aimbot fix (player+target), loja no painel, TP truck exact, cameras destroy real.
+
+local V = "v8.2"
+local P = game:GetService("Players")
+local R = game:GetService("RunService")
+local RS = game:GetService("ReplicatedStorage")
+local U = game:GetService("UserInputService")
+local HS = game:GetService("HttpService")
+local VU = game:GetService("VirtualUser")
+local L = game:GetService("Lighting")
+local LP = P.LocalPlayer
+local Cam = workspace.CurrentCamera
+local CF = "ZimoSt_v82.json"
+
+-- ============================================================
+-- CONFIG
+-- ============================================================
+local D = {
+    -- AIMBOT
+    aim_en=false, aim_af=true, aim_tp=true, aim_wp=false, aim_silent=false,
+    aim_fov=160, aim_sm=0.28, aim_max=150, hitbox_on=true, hitbox_sz=12,
+    aim_players=false, aim_guard=true, aim_staff=false, aim_real=true, aim_decoy=false, aim_npc=false,
+    auto_eq=true, gm=false, fov_circle=true,
+    -- ESP
+    esp_en=true, esp_box=true, esp_nm=true, esp_max=400,
+    esp_pl=true, esp_gr=true, esp_tg=true, esp_dc=false, esp_ci=true,
+    -- FACTORY
+    fac_paper=true, fac_lamp=true, fac_vault=true, fac_cam=false,
+    lamp_max=8, lamp_unlit=true,
+    -- MOV
+    speed_en=false, speed_max=22, noclip=false, fly=false, fly_spd=55, inf_jump=false,
+    -- MISC
+    night=false, auto_cam=false,
+    -- UI
+    open=false, px=nil, py=nil, pw=nil, ph=nil, fbx=0.92, fby=0.45, fbs=48,
+}
+
+local function lcfg()
+    if not (writefile and isfile and readfile) then return {} end
+    if not isfile(CF) then return {} end
+    local ok, d = pcall(function() return HS:JSONDecode(readfile(CF)) end)
+    if ok and type(d) == "table" then return d end
+    return {}
+end
+local cfg = {}
+for k, v in pairs(D) do cfg[k] = v end
+for k, v in pairs(lcfg()) do if cfg[k] ~= nil then cfg[k] = v end end
+-- correções pós-load
+cfg.auto_eq = true
+cfg.aim_af = true
+if cfg.aim_max and cfg.aim_max < 100 then cfg.aim_max = 150 end
+
+local function scfg()
+    if not writefile then return end
+    local o = {}
+    for k, v in pairs(cfg) do
+        if type(v) == "number" or type(v) == "boolean" or type(v) == "string" then o[k] = v end
+    end
+    pcall(function() writefile(CF, HS:JSONEncode(o)) end)
+end
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+local function hui()
+    local ok, h = pcall(function() return gethui and gethui() end)
+    if ok and h then return h end
+    return LP:WaitForChild("PlayerGui")
+end
+local function ch() return LP.Character end
+local function hrp() local c = ch(); return c and c:FindFirstChild("HumanoidRootPart") end
+local function hum() local c = ch(); return c and c:FindFirstChildOfClass("Humanoid") end
+
+local function sa()
+    local vp = Cam.ViewportSize
+    if vp.X < 100 or vp.Y < 100 then vp = Vector2.new(375, 812) end
+    local t, b = 0, 0
+    local a = vp.X / vp.Y
+    if a > 0.42 and a < 0.55 then
+        t = math.floor(47 * (vp.Y / 812)); b = math.floor(34 * (vp.Y / 812))
+    end
+    return vp, t, b
+end
+local VP, ST, SB = sa()
+
+local hitm = RS:FindFirstChild("HITM")
+local rf = hitm and hitm:FindFirstChild("Remotes")
+local FireR = rf and rf:FindFirstChild("Fire")
+
+-- ============================================================
+-- CLASSIFICACAO
+-- ============================================================
+-- so Mr. X e decoy. Influencer/Foreman/Developer sao alvos reais.
+local DECOY_PAT = {"mr. x", "mrx"}
+local function is_decoy_name(name)
+    local n = tostring(name or ""):lower()
+    for _, p in ipairs(DECOY_PAT) do
+        if n:find(p, 1, true) then return true end
+    end
+    return false
+end
+
+local function cls(m)
+    local pl = P:GetPlayerFromCharacter(m)
+    if pl then return "player" end
+    local kind = tostring(m:GetAttribute("Kind") or ""):lower()
+    local outfit = tostring(m:GetAttribute("Outfit") or ""):lower()
+    local comb = m.Name:lower() .. " " .. kind .. " " .. outfit
+    if comb:find("watch") or comb:find("guard") or comb:find("guarda") or comb:find("captain")
+       or comb:find("police") or comb:find("polic") or comb:find("security") or comb:find("cop") then
+        return "guard"
+    end
+    local is_target = m:GetAttribute("IsTarget") == true or m:GetAttribute("Target") == true
+        or comb:find("target") or comb:find("alvo") or comb:find("victim") or comb:find("vitim")
+        or comb:find("mr. x") or comb:find("mrx") or comb:find("influencer")
+        or comb:find("foreman") or comb:find("developer") or comb:find("boss") or comb:find("vip")
+        or comb:find("subject") or comb:find("sujeito")
+    if is_target then
+        if is_decoy_name(m.Name) then return "decoy" end
+        return "target"
+    end
+    if m:GetAttribute("NPC") == true or comb:find("staff") or comb:find("shopkeeper")
+       or comb:find("citizen") or comb:find("civil") or comb:find("npc") then
+        return "citizen"
+    end
+    return "npc"
+end
+
+-- ============================================================
+-- REGISTRY
+-- ============================================================
+local Reg = { e = {}, k = {} }
+
+local function reg(m)
+    if not m or not m:IsA("Model") or m == ch() then return end
+    local h = m:FindFirstChildOfClass("Humanoid")
+    if not h or h.Health <= 0 then return end
+    local rt = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head")
+    if not rt then return end
+    if Reg.e[m] then
+        Reg.e[m].h = h; Reg.e[m].r = rt; Reg.e[m].hb = m:FindFirstChild("HeadHitbox")
+        if h.Health <= 0 then Reg.del(m) end
+        return
+    end
+    local pl = P:GetPlayerFromCharacter(m)
+    local e = { m = m, h = h, r = rt, hb = m:FindFirstChild("HeadHitbox"), k = cls(m), n = pl and pl.Name or m.Name }
+    Reg.e[m] = e
+    Reg.k[e.k] = Reg.k[e.k] or {}
+    Reg.k[e.k][m] = e
+end
+function Reg.del(m)
+    local e = Reg.e[m]; if not e then return end
+    Reg.e[m] = nil
+    if Reg.k[e.k] then Reg.k[e.k][m] = nil end
+end
+local function all() local o = {} for _, e in pairs(Reg.e) do table.insert(o, e) end return o end
+local function by_kind(k) local o = {} if Reg.k[k] then for _, e in pairs(Reg.k[k]) do table.insert(o, e) end end return o end
+local function cnt() local n = 0 for _ in pairs(Reg.e) do n = n + 1 end return n end
+
+local function scan_reg()
+    local present = {}
+    local rt = workspace:FindFirstChild("HITM_Runtime") or workspace
+    for _, m in ipairs(rt:GetDescendants()) do
+        if m:IsA("Model") and m ~= ch() and not P:GetPlayerFromCharacter(m) then
+            local h = m:FindFirstChildOfClass("Humanoid")
+            if h then
+                present[m] = true
+                reg(m)
+                local e = Reg.e[m]
+                if e then
+                    e.h = h
+                    e.r = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head") or e.r
+                    e.hb = m:FindFirstChild("HeadHitbox")
+                    if h.Health <= 0 then Reg.del(m) end
+                end
+            end
+        end
+    end
+    for _, pl in ipairs(P:GetPlayers()) do
+        if pl ~= LP and pl.Character then
+            present[pl.Character] = true
+            reg(pl.Character)
+        end
+    end
+    for m in pairs(Reg.e) do
+        if not m.Parent or not present[m] then Reg.del(m) end
+    end
+end
+workspace.DescendantAdded:Connect(function(i)
+    if i:IsA("Model") and i:FindFirstChildOfClass("Humanoid") then task.defer(function() reg(i) end) end
+end)
+workspace.DescendantRemoving:Connect(function(i)
+    if i:IsA("Model") and Reg.e[i] then Reg.del(i) end
+end)
+scan_reg()
+task.spawn(function() while true do task.wait(2.5); scan_reg() end end)
+
+local function hbox(e)
+    local m = e.m; if not m then return nil end
+    local hb = e.hb or m:FindFirstChild("HeadHitbox")
+    if hb and hb:IsA("BasePart") then return hb end
+    local h = m:FindFirstChild("Head")
+    if h and h:IsA("BasePart") then return h end
+    local t = m:FindFirstChild("UpperTorso") or m:FindFirstChild("Torso") or m:FindFirstChild("HumanoidRootPart")
+    if t and t:IsA("BasePart") then return t end
+    return e.r
+end
+
+-- ============================================================
+-- FACTORY (papeis / lampadas / cofre / cameras)
+-- ============================================================
+local Fac = { papers={}, lamps={}, vaults={}, cams={} }
+local PAT_P = {"paper", "scrap", "papel", "senha", "code", "piece", "fragment", "clue", "note", "nota", "ficha", "cartao", "cartão", "pista", "password", "documento", "doc", "sheet", "page", "pagina", "página"}
+local PAT_L = {"lamp", "lâmpada", "lampada"}
+local PAT_EX = {"camera", "cctv", "door", "porta", "keypad", "safe", "cofre", "paper", "papel", "senha", "code", "vault", "banker", "light", "street", "poste", "farol"}
+local PAT_V = {"vault", "banker", "cofre", "safe", "bank", "lid", "bloqueado"}
+local PAT_C = {"camera", "cctv", "security", "surveil", "cam_", "lens", "spycam", "webcam"}
+
+local function m_any(s, l)
+    if not s then return false end
+    s = tostring(s):lower()
+    for _, p in ipairs(l) do if s:find(p, 1, true) then return true end end
+    return false
+end
+local function up_part(inst)
+    local cur = inst
+    for _ = 1, 6 do
+        if not cur then return nil end
+        if cur:IsA("BasePart") then return cur end
+        if cur:IsA("Model") then
+            local p = cur.PrimaryPart or cur:FindFirstChild("Head") or cur:FindFirstChildWhichIsA("BasePart")
+            if p then return p end
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function scan_fac()
+    local pP, pL, pV, pC = {}, {}, {}, {}
+    local sP, sL, sV, sC = {}, {}, {}, {}
+    local function add(lst, seen, part, name, obj)
+        if not part then return end
+        local id = part:GetDebugId()
+        if seen[id] then return end
+        seen[id] = true
+        table.insert(lst, { part = part, name = name or part.Name, obj = obj or part })
+    end
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d ~= LP.Character and not (LP.Character and d:IsDescendantOf(LP.Character)) then
+            local comb = tostring(d.Name)
+            if d.Parent then comb = comb .. " " .. tostring(d.Parent.Name) end
+            if d:IsA("ProximityPrompt") then
+                comb = comb .. " " .. tostring(d.ActionText or "") .. " " .. tostring(d.ObjectText or "")
+            elseif d:IsA("TextLabel") and d.Text ~= "" then
+                comb = comb .. " " .. d.Text
+            end
+            if m_any(comb, PAT_P) then
+                add(pP, sP, up_part(d), d.Name, d)
+            elseif m_any(comb, PAT_L) and not m_any(comb, PAT_EX) then
+                add(pL, sL, up_part(d), d.Name, d)
+            elseif m_any(comb, PAT_V) then
+                add(pV, sV, up_part(d), d.Name, d)
+            end
+            local nm = tostring(d.Name):lower()
+            local chit = m_any(nm, PAT_C)
+            if not chit and d:IsA("BasePart") then
+                pcall(function()
+                    if d:GetAttribute("Camera") == true or d:GetAttribute("IsCamera") == true or d:GetAttribute("IsCCTV") == true then
+                        chit = true
+                    end
+                end)
+            end
+            if chit and (d:IsA("Model") or d:IsA("BasePart")) then
+                add(pC, sC, up_part(d), d.Name, d)
+            end
+        end
+    end
+    local r = hrp()
+    if r then
+        table.sort(pL, function(a, b) return (a.part.Position - r.Position).Magnitude < (b.part.Position - r.Position).Magnitude end)
+    end
+    local lamps_final = {}
+    for _, l in ipairs(pL) do
+        local lit = false
+        pcall(function()
+            local function chk(inst)
+                for _, k in ipairs({"Lit", "IsLit", "On", "IsOn", "LampOn", "Powered", "Activated", "LitUp"}) do
+                    local v = inst:GetAttribute(k)
+                    if v == true then return true end
+                end
+                return nil
+            end
+            local a = chk(l.part)
+            if a == true then lit = true
+            else
+                for _, dd in ipairs(l.part:GetDescendants()) do
+                    if chk(dd) == true then lit = true; break end
+                    if dd:IsA("ProximityPrompt") and dd.Enabled == false then lit = true; break end
+                end
+            end
+        end)
+        l.lit = lit
+        if not cfg.lamp_unlit or not lit then
+            if #lamps_final < cfg.lamp_max then table.insert(lamps_final, l) end
+        end
+    end
+    Fac.papers = pP
+    Fac.lamps = lamps_final
+    Fac.vaults = pV
+    Fac.cams = pC
+end
+task.spawn(function() while true do task.wait(2.2); pcall(scan_fac) end end)
+scan_fac()
+
+-- ============================================================
+-- CAMERAS DESTROY (real - destroi o model/part)
+-- ============================================================
+local function is_cam_obj(d)
+    if not d or d == LP.Character then return false end
+    if LP.Character and d:IsDescendantOf(LP.Character) then return false end
+    local nm = tostring(d.Name):lower()
+    if nm:find("camera", 1, true) or nm:find("cctv", 1, true) or nm:find("surveil", 1, true)
+        or nm:find("spycam", 1, true) or nm:find("webcam", 1, true)
+        or nm == "cam" or nm:find("cam_", 1, true) or nm:find("_cam", 1, true) then
+        return true
+    end
+    local ok, v = pcall(function()
+        return d:GetAttribute("IsCamera") or d:GetAttribute("Camera") or d:GetAttribute("IsCCTV")
+    end)
+    if ok and v == true then return true end
+    -- parent folder check
+    local par = d.Parent
+    for _ = 1, 3 do
+        if not par then break end
+        local pn = tostring(par.Name):lower()
+        if pn == "cameras" or pn == "cctv" or pn == "security" or pn:find("surveil", 1, true) then
+            return true
+        end
+        par = par.Parent
+    end
+    return false
+end
+
+local function destroy_cams_now()
+    local n = 0
+    local to_del = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if is_cam_obj(d) then
+            table.insert(to_del, d)
+        end
+    end
+    -- delete models first, then parts
+    for _, d in ipairs(to_del) do
+        if d:IsA("Model") and d.Parent then
+            local ok = pcall(function() d:Destroy() end)
+            if ok then n = n + 1 end
+        end
+    end
+    for _, d in ipairs(to_del) do
+        if d.Parent and d:IsA("BasePart") then
+            local par = d.Parent
+            if par and par:IsA("Model") and par ~= workspace then
+                local ok = pcall(function() par:Destroy() end)
+                if ok then n = n + 1 end
+            else
+                local ok = pcall(function() d:Destroy() end)
+                if ok then n = n + 1 end
+            end
+        end
+    end
+    return n
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.3)
+        if cfg.auto_cam then
+            pcall(destroy_cams_now)
+        end
+    end
+end)
+
+-- ============================================================
+-- TP SAFE + TP TRUCK EXATO
+-- ============================================================
+local function safe_tp(dest, look)
+    local c = ch(); local r = hrp()
+    if not c or not r then return false end
+    local sp = r.Position
+    local dist = (dest - sp).Magnitude
+    local steps = math.max(1, math.ceil(dist / 25))
+    for i = 1, steps do
+        local pos = sp:Lerp(dest, i / steps)
+        local cf = CFrame.new(pos)
+        if look then cf = CFrame.lookAt(pos, look) end
+        local r2 = hrp(); if not r2 then break end
+        r2.CFrame = cf
+        r2.AssemblyLinearVelocity = Vector3.zero
+        r2.Velocity = Vector3.zero
+        task.wait(0.03)
+    end
+    for _ = 1, 10 do
+        local r2 = hrp(); if not r2 then break end
+        local cf = CFrame.new(dest)
+        if look then cf = CFrame.lookAt(dest, look) end
+        r2.CFrame = cf
+        r2.AssemblyLinearVelocity = Vector3.zero
+        r2.Velocity = Vector3.zero
+        task.wait(0.02)
+    end
+    return true
+end
+
+local function tp_part(part, off, look)
+    if not part then return false end
+    off = off or 3.5
+    local r = hrp(); if not r then return false end
+    local target = part.Position
+    local dir = r.Position - target
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.5 then dir = Vector3.new(0, 0, 1) end
+    dir = dir.Unit
+    local dest = target + dir * off
+    local pr = RaycastParams.new()
+    pr.FilterType = Enum.RaycastFilterType.Exclude
+    pr.FilterDescendantsInstances = { ch() }
+    local res = workspace:Raycast(dest + Vector3.new(0, 10, 0), Vector3.new(0, -40, 0), pr)
+    if res then dest = res.Position + Vector3.new(0, 3, 0) end
+    safe_tp(dest, look or target)
+    return true
+end
+
+-- TP CAMINHAO: procura seat / attachment / cargo / driver
+local function find_truck()
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Model") or d:IsA("BasePart") then
+            local n = tostring(d.Name):lower()
+            if n:find("truck") or n:find("caminh") or n:find("vehicle") or n:find("van") then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function tp_truck_seat()
+    local truck = find_truck()
+    if not truck then return false, "sem truck" end
+
+    -- 1) VehicleSeat / Seat
+    for _, d in ipairs(truck:GetDescendants()) do
+        if d:IsA("VehicleSeat") or d:IsA("Seat") then
+            local h = hum()
+            if h then
+                pcall(function() d:Sit(h) end)
+                -- fallback se Sit falhar: teleporta pra cima
+                task.wait(0.1)
+                local r = hrp()
+                if r and (r.Position - d.Position).Magnitude > 5 then
+                    safe_tp(d.Position + Vector3.new(0, 2, 0))
+                end
+                return true, "seat"
+            end
+        end
+    end
+
+    -- 2) Attachment "Sit"/"Seat"/"Driver"/"Passenger"
+    for _, d in ipairs(truck:GetDescendants()) do
+        if d:IsA("Attachment") then
+            local n = tostring(d.Name):lower()
+            if n:find("sit") or n:find("seat") or n:find("driver") or n:find("passenger") then
+                local pos = d.Position
+                if d.Parent and d.Parent:IsA("BasePart") then
+                    pos = d.Parent.Position + d.Position
+                end
+                safe_tp(pos + Vector3.new(0, 1, 0))
+                return true, "attach"
+            end
+        end
+    end
+
+    -- 3) Part nomeada cargo/caçamba/bed/trunk/back
+    for _, d in ipairs(truck:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local n = tostring(d.Name):lower()
+            if n:find("cargo") or n:find("back") or n:find("bed") or n:find("trunk")
+                or n:find("hold") or n:find("bau") or n:find("baú") or n:find("sit") then
+                safe_tp(d.Position + Vector3.new(0, 3, 0))
+                return true, "part:" .. d.Name
+            end
+        end
+    end
+
+    -- 4) Pivot do caminhão
+    local pos = truck:IsA("Model") and truck:GetPivot().Position or truck.Position
+    safe_tp(pos + Vector3.new(0, 5, 0))
+    return true, "pivot"
+end
+
+-- ============================================================
+-- LOJA (abre UI, clica em botao por keyword)
+-- ============================================================
+local function click_btn_center(btn)
+    local center = btn.AbsolutePosition + btn.AbsoluteSize / 2
+    pcall(function()
+        VU:CaptureController()
+        VU:ClickButton1(center)
+        task.wait(0.12)
+        VU:ClickButton1(center)
+    end)
+end
+
+local function open_shop()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+            local txt = tostring(d.Text or "") .. " " .. tostring(d.Name or "")
+            local tl = txt:lower()
+            if tl:find("loja", 1, true) or tl:find("shop", 1, true) then
+                click_btn_center(d)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function click_kw(kw)
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    local matches = {}
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+            local txt = tostring(d.Text or "") .. " " .. tostring(d.Name or "")
+            if txt:lower():find(kw:lower(), 1, true) then
+                table.insert(matches, d)
+            end
+        end
+    end
+    if #matches == 0 then return false end
+    click_btn_center(matches[1])
+    return true
+end
+
+local function buy_item(kw)
+    open_shop()
+    task.wait(0.4)
+    if not click_kw(kw) then
+        return false, "nao achou: " .. kw
+    end
+    task.wait(0.25)
+    -- tenta clicar no "Comprar"/"Buy" que aparece
+    click_kw("comprar")
+    click_kw("buy")
+    return true, "comprado: " .. kw
+end
+
+local function scan_shop_debug()
+    open_shop()
+    task.wait(0.4)
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return end
+    print("[Z] ==== SHOP UI ====")
+    local n = 0
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+            local t = tostring(d.Text or "")
+            if t ~= "" then
+                n = n + 1
+                if n <= 40 then
+                    print(string.format("[Z] %s | %s", tostring(d.Name):sub(1, 30), t:sub(1, 50)))
+                end
+            end
+        end
+    end
+    print("[Z] total buttons:", n)
+end
+
+-- ============================================================
+-- AIMBOT (fix: player + target, auto-fire multi-metodo)
+-- ============================================================
+local fireStats = { sent = 0 }
+local lfire = 0
+
+local function aim_ok(k)
+    if k == "player" then return cfg.aim_players end
+    if k == "guard" then return cfg.aim_guard end
+    if k == "citizen" then return cfg.aim_staff end
+    if k == "target" then return cfg.aim_real end
+    if k == "decoy" then return cfg.aim_decoy end
+    if k == "npc" then return cfg.aim_npc end
+    return false
+end
+
+local function fire(e, no_tp)
+    if not e or not e.m then return false end
+    local hb = hbox(e); if not hb then return false end
+    local r = hrp(); if not r then return false end
+
+    if (hb.Position - r.Position).Magnitude > 25 and not no_tp and cfg.aim_tp then
+        tp_part(hb, 3.5, hb.Position)
+        task.wait(0.05)
+        r = hrp(); if not r then return false end
+    end
+
+    if os.clock() - lfire < 0.08 then return false end
+    lfire = os.clock()
+
+    local r2 = hrp()
+    if r2 then pcall(function() r2.CFrame = CFrame.lookAt(r2.Position, hb.Position) end) end
+    Cam.CFrame = CFrame.new(Cam.CFrame.Position, hb.Position)
+
+    -- 1) Fire remote (HITM) se existir
+    if FireR then
+        local org = (r2 and r2.Position or Cam.CFrame.Position) + Vector3.new(0, 0.5, 0)
+        pcall(function()
+            if FireR:IsA("RemoteEvent") then
+                FireR:FireServer(org, false, hb, hb.Position)
+            else
+                FireR:InvokeServer(org, false, hb, hb.Position)
+            end
+        end)
+    end
+
+    -- 2) Tool:Activate + ClickButton1 (generico)
+    local c = ch()
+    local tool = c and c:FindFirstChildWhichIsA("Tool")
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+    pcall(function()
+        VU:CaptureController()
+        VU:ClickButton1(Vector2.new(VP.X / 2, VP.Y / 2))
+    end)
+
+    fireStats.sent = fireStats.sent + 1
+    return true
+end
+
+local function pick_aim()
+    local r = hrp(); if not r then return nil end
+    local ct = VP / 2
+    local best, bd = nil, math.huge
+    for _, e in ipairs(all()) do
+        if e.m and e.m.Parent and e.h and e.h.Health > 0 and e.r and aim_ok(e.k) then
+            if (e.r.Position - r.Position).Magnitude <= cfg.aim_max then
+                local hb = hbox(e)
+                if hb then
+                    local sp, on = Cam:WorldToViewportPoint(hb.Position)
+                    if on and sp.Z > 0 then
+                        local d2 = (Vector2.new(sp.X, sp.Y) - ct).Magnitude
+                        if d2 <= cfg.aim_fov then
+                            local s = d2
+                            if e.k == "target" then s = s * 0.4
+                            elseif e.k == "guard" then s = s * 0.8 end
+                            if s < bd then bd = s; best = e end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local sil_t, aim_t = nil, nil
+
+R.RenderStepped:Connect(function()
+    if not (cfg.aim_silent or cfg.aim_en) then sil_t = nil; aim_t = nil; return end
+    local t = pick_aim()
+    sil_t = t
+    if cfg.aim_en then aim_t = t end
+end)
+
+pcall(function()
+    local old
+    old = hookmetamethod(game, "__namecall", function(self, ...)
+        local m = getnamecallmethod()
+        if cfg.gm then
+            if m == "TakeDamage" and typeof(self) == "Instance" and self:IsA("Humanoid") then
+                local c = LP.Character
+                if c and self.Parent == c then return end
+            end
+            if m == "FireServer" and self == FireR then
+                local a = {...}
+                local hb = a[3]
+                if typeof(hb) == "Instance" and LP.Character and hb:IsDescendantOf(LP.Character) then return end
+            end
+        end
+        if cfg.aim_silent and m == "FireServer" and self == FireR then
+            if sil_t and sil_t.m and sil_t.m.Parent then
+                local hb = hbox(sil_t)
+                if hb then
+                    local a = {...}
+                    a[3] = hb; a[4] = hb.Position
+                    return old(self, unpack(a))
+                end
+            end
+        end
+        return old(self, ...)
+    end)
+end)
+
+local function has_wp()
+    local c = ch(); return c ~= nil and c:FindFirstChildWhichIsA("Tool") ~= nil
+end
+
+pcall(function() R:UnbindFromRenderStep("ZC") end)
+R:BindToRenderStep("ZC", Enum.RenderPriority.Camera.Value + 5, function()
+    if not cfg.aim_en then return end
+    if cfg.aim_wp and not has_wp() then return end
+    if not aim_t or not aim_t.m or not aim_t.m.Parent then return end
+    local hb = hbox(aim_t); if not hb then return end
+    Cam.CFrame = Cam.CFrame:Lerp(CFrame.new(Cam.CFrame.Position, hb.Position), cfg.aim_sm)
+end)
+
+-- auto-fire loop
+task.spawn(function()
+    while true do
+        task.wait(0.08)
+        if cfg.aim_en and cfg.aim_af and aim_t and aim_t.m and aim_t.m.Parent then
+            if cfg.aim_wp and not has_wp() then continue end
+            -- auto-equip
+            if cfg.auto_eq then
+                local c = ch()
+                if c and not c:FindFirstChildWhichIsA("Tool") then
+                    local bp = LP:FindFirstChild("Backpack")
+                    local h = c:FindFirstChildOfClass("Humanoid")
+                    if bp and h then
+                        for _, i in ipairs(bp:GetChildren()) do
+                            if i:IsA("Tool") then
+                                pcall(function() h:EquipTool(i) end)
+                                task.wait(0.05)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+            local hb = hbox(aim_t)
+            if hb then
+                local r = hrp()
+                if r and (hb.Position - r.Position).Magnitude > 20 and cfg.aim_tp then
+                    tp_part(hb, 3.5, hb.Position)
+                    task.wait(0.05)
+                end
+                fire(aim_t, true)
+            end
+        end
+    end
+end)
+
+-- HITBOX EXPANDER
+local hbo = {}
+task.spawn(function()
+    while true do
+        task.wait(0.05)
+        if cfg.hitbox_on then
+            local sz = cfg.hitbox_sz
+            for _, e in ipairs(all()) do
+                if e.m and e.m.Parent then
+                    for _, nm in ipairs({"HeadHitbox", "Head"}) do
+                        local p = e.m:FindFirstChild(nm)
+                        if p and p:IsA("BasePart") then
+                            if not hbo[p] then hbo[p] = p.Size end
+                            local want = Vector3.new(sz, sz, sz)
+                            if nm == "Head" then want = Vector3.new(sz * 0.7, sz * 0.7, sz * 0.7) end
+                            if p.Size ~= want then pcall(function() p.Size = want end) end
+                        end
+                    end
+                end
+            end
+        else
+            for p, orig in pairs(hbo) do
+                if p and p.Parent then pcall(function() p.Size = orig end) end
+                hbo[p] = nil
+            end
+        end
+    end
+end)
+
+-- ============================================================
+-- SPEED / NOCLIP / FLY / GOD
+-- ============================================================
+local Spd = { cap = 18, rub = 0, lp = nil }
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if cfg.speed_en then
+            local r = hrp()
+            if r and Spd.lp then
+                local mv = (r.Position - Spd.lp).Magnitude
+                if mv < Spd.cap * 0.5 then
+                    Spd.rub = Spd.rub + 1
+                    Spd.cap = math.max(16, Spd.cap - 1)
+                elseif mv > Spd.cap * 1.2 and Spd.cap < cfg.speed_max then
+                    Spd.cap = math.min(cfg.speed_max, Spd.cap + 1)
+                    Spd.rub = 0
+                end
+            end
+            if r then Spd.lp = r.Position end
+        else
+            Spd.lp = nil
+        end
+    end
+end)
+
+R.Heartbeat:Connect(function(dt)
+    local h = hum(); local r = hrp()
+    if not h or not r then return end
+    h.JumpPower = 50; h.UseJumpPower = true
+    if cfg.inf_jump and h:GetState() == Enum.HumanoidStateType.Freefall then
+        h:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+    if cfg.noclip then
+        for _, p in ipairs(ch():GetDescendants()) do
+            if p:IsA("BasePart") then p.CanCollide = false end
+        end
+    end
+    if not cfg.speed_en then
+        if h.WalkSpeed ~= 16 then h.WalkSpeed = 16 end
+        return
+    end
+    if h.WalkSpeed ~= 16 then h.WalkSpeed = 16 end
+    local md = h.MoveDirection
+    if md.Magnitude > 0.05 then
+        local u = Vector3.new(md.X, 0, md.Z)
+        if u.Magnitude > 0.01 then
+            u = u.Unit
+            r.CFrame = r.CFrame + u * (Spd.cap * math.min(dt, 1/30))
+            r.Velocity = Vector3.new(u.X * Spd.cap, r.Velocity.Y, u.Z * Spd.cap)
+        end
+    end
+end)
+
+local fly_bv = nil
+R.RenderStepped:Connect(function()
+    if not cfg.fly then
+        if fly_bv then fly_bv:Destroy(); fly_bv = nil end
+        return
+    end
+    local r = hrp(); if not r then return end
+    if not fly_bv or fly_bv.Parent ~= r then
+        if fly_bv then fly_bv:Destroy() end
+        fly_bv = Instance.new("BodyVelocity")
+        fly_bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+        fly_bv.Parent = r
+    end
+    local mv = Vector3.zero
+    if U:IsKeyDown(Enum.KeyCode.W) then mv += Cam.CFrame.LookVector end
+    if U:IsKeyDown(Enum.KeyCode.S) then mv -= Cam.CFrame.LookVector end
+    if U:IsKeyDown(Enum.KeyCode.A) then mv -= Cam.CFrame.RightVector end
+    if U:IsKeyDown(Enum.KeyCode.D) then mv += Cam.CFrame.RightVector end
+    if U:IsKeyDown(Enum.KeyCode.Space) then mv += Vector3.new(0, 1, 0) end
+    if U:IsKeyDown(Enum.KeyCode.LeftControl) then mv -= Vector3.new(0, 1, 0) end
+    fly_bv.Velocity = mv * cfg.fly_spd
+end)
+
+local gmp = false
+task.spawn(function()
+    while true do
+        task.wait(0.1)
+        local h = hum()
+        if cfg.gm and h then
+            if h.MaxHealth < 1e6 then h.MaxHealth = 1e9 end
+            if h.Health < h.MaxHealth then h.Health = h.MaxHealth end
+            h.BreakJointsOnDeath = false
+            gmp = true
+        elseif gmp and h then
+            h.MaxHealth = 100
+            if h.Health > 100 then h.Health = 100 end
+            h.BreakJointsOnDeath = true
+            gmp = false
+        end
+    end
+end)
+
+local nlp = nil
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if cfg.night ~= nlp then
+            nlp = cfg.night
+            if cfg.night then
+                L.Ambient = Color3.fromRGB(210, 210, 210)
+                L.OutdoorAmbient = Color3.fromRGB(210, 210, 210)
+                L.Brightness = 3; L.ClockTime = 12
+                L.FogEnd = 100000; L.FogStart = 100000
+            else
+                L.Ambient = Color3.fromRGB(70, 70, 70)
+                L.OutdoorAmbient = Color3.fromRGB(70, 70, 70)
+                L.Brightness = 2
+            end
+        end
+    end
+end)
+
+-- FOV circle
+local fg = Instance.new("ScreenGui")
+fg.Name = "ZFov"; fg.ResetOnSpawn = false; fg.IgnoreGuiInset = true
+fg.DisplayOrder = 4; fg.Parent = hui()
+local fr = Instance.new("Frame", fg)
+fr.BackgroundTransparency = 1
+fr.AnchorPoint = Vector2.new(0.5, 0.5)
+fr.Position = UDim2.new(0.5, 0, 0.5, 0)
+fr.BorderSizePixel = 0; fr.Visible = false
+Instance.new("UICorner", fr).CornerRadius = UDim.new(1, 0)
+local fst = Instance.new("UIStroke", fr)
+fst.Color = Color3.fromRGB(255, 62, 92); fst.Thickness = 2; fst.Transparency = 0.3
+R.RenderStepped:Connect(function()
+    local show = (cfg.aim_en or cfg.aim_silent) and cfg.fov_circle
+    fr.Visible = show
+    if show then
+        local sz = math.floor(cfg.aim_fov * 2)
+        fr.Size = UDim2.new(0, sz, 0, sz)
+    end
+end)
+
+-- ============================================================
+-- ESP GERAL
+-- ============================================================
+local EG = { g = nil, nd = {} }
+local ECO = {
+    player = Color3.fromRGB(255, 255, 255),
+    guard = Color3.fromRGB(56, 189, 248),
+    target = Color3.fromRGB(255, 55, 55),
+    decoy = Color3.fromRGB(255, 150, 0),
+    citizen = Color3.fromRGB(74, 222, 128),
+}
+local function e_vis(k)
+    if k == "player" then return cfg.esp_pl end
+    if k == "guard" then return cfg.esp_gr end
+    if k == "target" then return cfg.esp_tg end
+    if k == "decoy" then return cfg.esp_dc end
+    if k == "citizen" then return cfg.esp_ci end
+    return false
+end
+local function init_e()
+    if EG.g then return end
+    local g = Instance.new("ScreenGui")
+    g.Name = "ZESP"; g.ResetOnSpawn = false; g.IgnoreGuiInset = true
+    g.DisplayOrder = 5; g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    g.Parent = hui(); EG.g = g
+end
+local function mk_e(id)
+    init_e()
+    local n = {}
+    local bx = Instance.new("Frame")
+    bx.BackgroundTransparency = 1; bx.BorderSizePixel = 0; bx.Visible = false
+    bx.ZIndex = 1; bx.Parent = EG.g
+    n.bx = bx; n.st = Instance.new("UIStroke", bx); n.st.Thickness = 1.5
+    local lb = Instance.new("TextLabel")
+    lb.BackgroundTransparency = 1; lb.Font = Enum.Font.Code; lb.TextSize = 11
+    lb.TextStrokeTransparency = 0.3; lb.TextXAlignment = Enum.TextXAlignment.Center
+    lb.Visible = false; lb.ZIndex = 2; lb.Parent = EG.g
+    n.lb = lb
+    EG.nd[id] = n
+    return n
+end
+R.RenderStepped:Connect(function()
+    if not cfg.esp_en then
+        for _, n in pairs(EG.nd) do n.bx.Visible = false; n.lb.Visible = false end
+        return
+    end
+    local r = hrp(); if not r then return end
+    local act = {}
+    for _, e in ipairs(all()) do
+        if e.m and e.m.Parent and e.r and e_vis(e.k) then
+            local d = (e.r.Position - r.Position).Magnitude
+            if d <= cfg.esp_max then
+                local id = e.m:GetDebugId()
+                local n = EG.nd[id] or mk_e(id)
+                local col = ECO[e.k] or Color3.new(1, 1, 1)
+                local hb = hbox(e) or e.r
+                local sp, on = Cam:WorldToViewportPoint(hb.Position)
+                if on and sp.Z > 0 then
+                    act[id] = true
+                    local h = math.clamp(2400 / d, 22, 280)
+                    local w = h * 0.5
+                    if cfg.esp_box then
+                        n.bx.Visible = true
+                        n.bx.Position = UDim2.fromOffset(sp.X - w / 2, sp.Y - h / 2)
+                        n.bx.Size = UDim2.fromOffset(w, h)
+                        n.st.Color = col
+                    else
+                        n.bx.Visible = false
+                    end
+                    if cfg.esp_nm then
+                        n.lb.Visible = true
+                        n.lb.Position = UDim2.fromOffset(sp.X - 80, sp.Y - h / 2 - 14)
+                        n.lb.Size = UDim2.fromOffset(160, 12)
+                        n.lb.TextColor3 = col
+                        n.lb.Text = string.format("%s %s %dm", e.k:upper(), e.n, math.floor(d))
+                    else
+                        n.lb.Visible = false
+                    end
+                end
+            end
+        end
+    end
+    for id, n in pairs(EG.nd) do
+        if not act[id] then n.bx.Visible = false; n.lb.Visible = false end
+    end
+end)
+
+-- ============================================================
+-- ESP FACTORY (papeis / lampadas / cofre / cameras)
+-- ============================================================
+local FG = { g = nil, nd = {} }
+local FCO = {
+    paper = Color3.fromRGB(0, 255, 120),
+    lamp = Color3.fromRGB(255, 200, 0),
+    vault = Color3.fromRGB(255, 60, 60),
+    cam = Color3.fromRGB(200, 80, 255),
+}
+local FTA = { paper = "[PAPEL]", lamp = "[LAMP]", vault = "[COFRE]", cam = "[CAM]" }
+local function init_f()
+    if FG.g then return end
+    local g = Instance.new("ScreenGui")
+    g.Name = "ZFESP"; g.ResetOnSpawn = false; g.IgnoreGuiInset = true
+    g.DisplayOrder = 6; g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    g.Parent = hui(); FG.g = g
+end
+local function f_list()
+    local o = {}
+    if cfg.fac_paper then for _, it in ipairs(Fac.papers) do table.insert(o, { it = it, k = "paper" }) end end
+    if cfg.fac_lamp then for _, it in ipairs(Fac.lamps) do table.insert(o, { it = it, k = "lamp" }) end end
+    if cfg.fac_vault then for _, it in ipairs(Fac.vaults) do table.insert(o, { it = it, k = "vault" }) end end
+    if cfg.fac_cam then for _, it in ipairs(Fac.cams) do table.insert(o, { it = it, k = "cam" }) end end
+    return o
+end
+task.spawn(function()
+    while true do
+        task.wait(0.6)
+        init_f()
+        local act = {}
+        local r = hrp()
+        for _, entry in ipairs(f_list()) do
+            local it = entry.it; local k = entry.k
+            if it.part and it.part.Parent then
+                local id = it.part:GetDebugId()
+                act[id] = true
+                local node = FG.nd[id]
+                if not node then
+                    node = {}
+                    local hl = Instance.new("Highlight")
+                    hl.FillColor = FCO[k]
+                    hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                    hl.FillTransparency = 0.35
+                    hl.OutlineTransparency = 0
+                    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    hl.Adornee = it.part
+                    hl.Parent = it.part
+                    node.hl = hl
+                    local bb = Instance.new("BillboardGui")
+                    bb.Size = UDim2.new(0, 220, 0, 34)
+                    bb.StudsOffset = Vector3.new(0, 3.5, 0)
+                    bb.AlwaysOnTop = true
+                    bb.Adornee = it.part
+                    bb.Parent = it.part
+                    local lbl = Instance.new("TextLabel")
+                    lbl.Size = UDim2.new(1, 0, 1, 0)
+                    lbl.BackgroundTransparency = 1
+                    lbl.TextColor3 = FCO[k]
+                    lbl.Font = Enum.Font.Code
+                    lbl.TextSize = 13
+                    lbl.TextStrokeTransparency = 0.3
+                    lbl.Text = FTA[k] .. " " .. it.name
+                    lbl.Parent = bb
+                    node.bb = bb; node.lbl = lbl
+                    FG.nd[id] = node
+                end
+                if node.lbl and r then
+                    local d = (it.part.Position - r.Position).Magnitude
+                    node.lbl.Text = string.format("%s %s %dm", FTA[k], it.name, math.floor(d))
+                end
+            end
+        end
+        for id, node in pairs(FG.nd) do
+            if not act[id] then
+                if node.hl then node.hl:Destroy() end
+                if node.bb then node.bb:Destroy() end
+                FG.nd[id] = nil
+            end
+        end
+    end
+end)
+
+-- ============================================================
+-- UI
+-- ============================================================
+local TC = {
+    bg = Color3.fromRGB(10, 10, 14), bg2 = Color3.fromRGB(16, 16, 22), sb = Color3.fromRGB(8, 8, 12),
+    ac = Color3.fromRGB(255, 62, 92), tx = Color3.fromRGB(242, 243, 245), sub = Color3.fromRGB(138, 143, 154),
+    rw = Color3.fromRGB(22, 22, 28), gd = Color3.fromRGB(61, 255, 138), bd = Color3.fromRGB(44, 44, 56),
+}
+local UI = {}
+
+local function bui()
+    local g = Instance.new("ScreenGui")
+    g.Name = "ZUI"; g.ResetOnSpawn = false; g.IgnoreGuiInset = true
+    g.DisplayOrder = 10; g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    g.Parent = hui()
+
+    local mw = math.min(VP.X - 16, 320)
+    local mh = math.min(VP.Y - ST - SB - 16, 440)
+    local pw = math.clamp(cfg.pw or math.min(VP.X - 20, 310), mw, VP.X - 16)
+    local ph = math.clamp(cfg.ph or math.min(VP.Y - ST - SB - 24, 580), mh, VP.Y - ST - SB)
+    local px = math.clamp(cfg.px or (VP.X - pw - 8), 0, math.max(0, VP.X - pw))
+    local py = math.clamp(cfg.py or (ST + math.floor((VP.Y - ST - SB - ph) / 2)), ST, math.max(ST, VP.Y - SB - ph))
+
+    local sh = Instance.new("Frame", g)
+    sh.Size = UDim2.new(0, pw, 0, ph); sh.Position = UDim2.new(0, px + 4, 0, py + 4)
+    sh.BackgroundColor3 = Color3.new(0, 0, 0); sh.BackgroundTransparency = 0.35
+    sh.BorderSizePixel = 0; sh.ZIndex = 0
+
+    local p = Instance.new("Frame", g)
+    p.Name = "P"; p.Size = UDim2.new(0, pw, 0, ph); p.Position = UDim2.new(0, px, 0, py)
+    p.BackgroundColor3 = TC.bg; p.BorderSizePixel = 0
+    p.Visible = cfg.open; p.ClipsDescendants = true; p.ZIndex = 2
+    local ps = Instance.new("UIStroke", p); ps.Color = TC.bd; ps.Thickness = 2
+
+    local hd = Instance.new("Frame", p)
+    hd.Name = "H"; hd.Size = UDim2.new(1, 0, 0, 42); hd.BackgroundColor3 = TC.bg2
+    hd.BorderSizePixel = 0; hd.Active = true; hd.ZIndex = 4
+    local hl = Instance.new("Frame", hd)
+    hl.Size = UDim2.new(1, 0, 0, 1); hl.Position = UDim2.new(0, 0, 1, -1)
+    hl.BackgroundColor3 = TC.bd; hl.BorderSizePixel = 0; hl.ZIndex = 5
+
+    local ti = Instance.new("TextLabel", hd)
+    ti.Size = UDim2.new(1, -110, 0, 22); ti.Position = UDim2.new(0, 10, 0, 4)
+    ti.BackgroundTransparency = 1; ti.Text = "> ZIMO " .. V
+    ti.TextColor3 = TC.tx; ti.Font = Enum.Font.Code; ti.TextSize = 14
+    ti.TextXAlignment = Enum.TextXAlignment.Left; ti.ZIndex = 5
+
+    local sub = Instance.new("TextLabel", hd)
+    sub.Size = UDim2.new(1, -110, 0, 12); sub.Position = UDim2.new(0, 22, 0, 24)
+    sub.BackgroundTransparency = 1; sub.Text = "FACTORY / SILENT ASSASSIN"
+    sub.TextColor3 = TC.sub; sub.Font = Enum.Font.Code; sub.TextSize = 8
+    sub.TextXAlignment = Enum.TextXAlignment.Left; sub.ZIndex = 5
+
+    local cl = Instance.new("TextButton", hd)
+    cl.Size = UDim2.new(0, 32, 0, 32); cl.Position = UDim2.new(1, -38, 0, 5)
+    cl.BackgroundColor3 = TC.bg; cl.Text = "X"; cl.TextColor3 = TC.ac
+    cl.Font = Enum.Font.Code; cl.TextSize = 16
+    cl.BorderSizePixel = 0; cl.AutoButtonColor = false; cl.ZIndex = 5
+    local cls_ = Instance.new("UIStroke", cl); cls_.Color = TC.bd; cls_.Thickness = 1
+
+    local tabs = {
+        { id = "aim", lb = "AIM" },
+        { id = "esp", lb = "ESP" },
+        { id = "fac", lb = "FAC" },
+        { id = "loja", lb = "LOJA" },
+        { id = "mov", lb = "MOV" },
+        { id = "diag", lb = "DIAG" },
+    }
+    local tb = Instance.new("Frame", p)
+    tb.Size = UDim2.new(1, 0, 0, 34); tb.Position = UDim2.new(0, 0, 0, 42)
+    tb.BackgroundColor3 = TC.sb; tb.BorderSizePixel = 0; tb.ZIndex = 3
+    local tbl = Instance.new("UIListLayout", tb)
+    tbl.FillDirection = Enum.FillDirection.Horizontal
+    tbl.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    tbl.VerticalAlignment = Enum.VerticalAlignment.Center
+    tbl.Padding = UDim.new(0, 2)
+
+    local ct = Instance.new("Frame", p)
+    ct.Name = "C"; ct.Size = UDim2.new(1, 0, 1, -76); ct.Position = UDim2.new(0, 0, 0, 76)
+    ct.BackgroundTransparency = 1; ct.ZIndex = 3
+
+    local function sec(par, t)
+        local w = Instance.new("Frame", par)
+        w.Size = UDim2.new(1, -12, 0, 22); w.BackgroundTransparency = 1
+        local l = Instance.new("TextLabel", w)
+        l.Size = UDim2.new(1, 0, 1, 0); l.Position = UDim2.new(0, 4, 0, 0)
+        l.BackgroundTransparency = 1; l.Text = "> " .. t:upper(); l.TextColor3 = TC.ac
+        l.Font = Enum.Font.Code; l.TextSize = 12; l.TextXAlignment = Enum.TextXAlignment.Left
+    end
+
+    local function tog(par, t, k)
+        local r = Instance.new("TextButton", par)
+        r.Size = UDim2.new(1, -12, 0, 44); r.BackgroundColor3 = TC.rw
+        r.Text = ""; r.AutoButtonColor = false; r.ClipsDescendants = true
+        local rs = Instance.new("UIStroke", r); rs.Color = TC.bd; rs.Thickness = 1
+        local l = Instance.new("TextLabel", r)
+        l.Size = UDim2.new(1, -64, 1, 0); l.Position = UDim2.new(0, 12, 0, 0)
+        l.BackgroundTransparency = 1; l.Text = t; l.TextColor3 = TC.tx
+        l.Font = Enum.Font.Code; l.TextSize = 12; l.TextXAlignment = Enum.TextXAlignment.Left
+        local sw = Instance.new("Frame", r)
+        sw.Size = UDim2.new(0, 40, 0, 20); sw.Position = UDim2.new(1, -48, 0.5, -10)
+        sw.BackgroundColor3 = cfg[k] and TC.ac or TC.bg; sw.BorderSizePixel = 0
+        local ss = Instance.new("UIStroke", sw); ss.Color = cfg[k] and TC.ac or TC.bd; ss.Thickness = 1.5
+        local kn = Instance.new("Frame", sw)
+        kn.Size = UDim2.new(0, 14, 0, 14)
+        kn.Position = cfg[k] and UDim2.new(1, -16, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+        kn.BackgroundColor3 = cfg[k] and TC.tx or TC.sub; kn.BorderSizePixel = 0
+        r.MouseButton1Click:Connect(function()
+            cfg[k] = not cfg[k]
+            sw.BackgroundColor3 = cfg[k] and TC.ac or TC.bg
+            ss.Color = cfg[k] and TC.ac or TC.bd
+            kn.Position = cfg[k] and UDim2.new(1, -16, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+            kn.BackgroundColor3 = cfg[k] and TC.tx or TC.sub
+            scfg()
+        end)
+    end
+
+    local function btn(par, t, cb)
+        local b = Instance.new("TextButton", par)
+        b.Size = UDim2.new(1, -12, 0, 42); b.BackgroundColor3 = TC.bg2
+        b.Text = "  " .. t; b.TextColor3 = TC.tx; b.Font = Enum.Font.Code; b.TextSize = 12
+        b.TextXAlignment = Enum.TextXAlignment.Left; b.BorderSizePixel = 0; b.AutoButtonColor = false
+        local s = Instance.new("UIStroke", b); s.Color = TC.bd; s.Thickness = 1
+        b.MouseButton1Click:Connect(function()
+            b.BackgroundColor3 = Color3.fromRGB(60, 25, 35)
+            task.delay(0.15, function() if b.Parent then b.BackgroundColor3 = TC.bg2 end end)
+            cb()
+        end)
+    end
+
+    local function sld(par, t, k, mn, mx)
+        local r = Instance.new("Frame", par)
+        r.Size = UDim2.new(1, -12, 0, 42); r.BackgroundColor3 = TC.rw; r.BorderSizePixel = 0
+        local rs = Instance.new("UIStroke", r); rs.Color = TC.bd; rs.Thickness = 1
+        local l = Instance.new("TextLabel", r)
+        l.Size = UDim2.new(0.36, 0, 1, 0); l.Position = UDim2.new(0, 10, 0, 0)
+        l.BackgroundTransparency = 1; l.Text = t; l.TextColor3 = TC.tx
+        l.Font = Enum.Font.Code; l.TextSize = 12; l.TextXAlignment = Enum.TextXAlignment.Left
+        local tr = Instance.new("Frame", r)
+        tr.Size = UDim2.new(0.40, 0, 0, 8); tr.Position = UDim2.new(0.40, 0, 0.5, 0)
+        tr.AnchorPoint = Vector2.new(0, 0.5); tr.BackgroundColor3 = TC.bg; tr.BorderSizePixel = 0
+        local trs = Instance.new("UIStroke", tr); trs.Color = TC.bd; trs.Thickness = 1
+        local fl = Instance.new("Frame", tr); fl.Size = UDim2.new(0, 0, 1, 0); fl.BackgroundColor3 = TC.ac; fl.BorderSizePixel = 0
+        local kn = Instance.new("Frame", tr); kn.Size = UDim2.new(0, 10, 0, 14); kn.AnchorPoint = Vector2.new(0.5, 0.5)
+        kn.BackgroundColor3 = TC.tx; kn.BorderSizePixel = 0
+        local vl = Instance.new("TextLabel", r)
+        vl.Size = UDim2.new(0.16, 0, 0, 26); vl.Position = UDim2.new(0.82, 0, 0.5, -13)
+        vl.BackgroundColor3 = TC.bg; vl.Text = tostring(math.floor(cfg[k]))
+        vl.TextColor3 = TC.tx; vl.Font = Enum.Font.Code; vl.TextSize = 12; vl.BorderSizePixel = 0
+        local vs = Instance.new("UIStroke", vl); vs.Color = TC.bd; vs.Thickness = 1
+        local function rfr()
+            local pr = math.clamp((cfg[k] - mn) / (mx - mn), 0, 1)
+            fl.Size = UDim2.new(pr, 0, 1, 0); kn.Position = UDim2.new(pr, 0, 0.5, 0)
+            vl.Text = tostring(math.floor(cfg[k]))
+        end
+        rfr()
+        local dn = nil
+        tr.InputBegan:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+                dn = i
+                i.Changed:Connect(function()
+                    if i.UserInputState == Enum.UserInputState.End then dn = nil; scfg() end
+                end)
+            end
+        end)
+        U.InputChanged:Connect(function(i)
+            if i == dn then
+                local rl = (i.Position.X - tr.AbsolutePosition.X) / tr.AbsoluteSize.X
+                cfg[k] = math.floor(mn + (mx - mn) * math.clamp(rl, 0, 1))
+                rfr()
+            end
+        end)
+    end
+
+    local pages = {}
+    for _, t in ipairs(tabs) do
+        local pg = Instance.new("ScrollingFrame", ct)
+        pg.Name = t.id; pg.Size = UDim2.new(1, 0, 1, 0); pg.BackgroundTransparency = 1
+        pg.ScrollBarThickness = 3; pg.ScrollBarImageColor3 = TC.ac; pg.Visible = false
+        local ll = Instance.new("UIListLayout", pg); ll.Padding = UDim.new(0, 4)
+        local pd = Instance.new("UIPadding", pg)
+        pd.PaddingTop = UDim.new(0, 6); pd.PaddingLeft = UDim.new(0, 6); pd.PaddingRight = UDim.new(0, 6)
+        ll:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+            pg.CanvasSize = UDim2.new(0, 0, 0, ll.AbsoluteContentSize.Y + 20)
+        end)
+        pages[t.id] = pg
+    end
+
+    -- AIM
+    sec(pages.aim, "Aimbot")
+    tog(pages.aim, "Ativar Aim", "aim_en")
+    tog(pages.aim, "Auto-Fire (ON default)", "aim_af")
+    tog(pages.aim, "Auto-Equip (ON default)", "auto_eq")
+    tog(pages.aim, "TP antes de atirar", "aim_tp")
+    tog(pages.aim, "Silent Aim", "aim_silent")
+    tog(pages.aim, "So com arma", "aim_wp")
+    tog(pages.aim, "Hitbox Expander", "hitbox_on")
+    sld(pages.aim, "Hitbox Size", "hitbox_sz", 6, 20)
+    sld(pages.aim, "FOV", "aim_fov", 60, 300)
+    sld(pages.aim, "Dist Max", "aim_max", 30, 500)
+    sld(pages.aim, "Suave", "aim_sm", 5, 100)
+    tog(pages.aim, "FOV Circle", "fov_circle")
+
+    sec(pages.aim, "Filtros de alvo")
+    tog(pages.aim, "Guardas", "aim_guard")
+    tog(pages.aim, "Staff/Civis", "aim_staff")
+    tog(pages.aim, "Alvo real (Influencer/Dev)", "aim_real")
+    tog(pages.aim, "Isca (Mr.X)", "aim_decoy")
+    tog(pages.aim, "Jogadores (teammates OFF)", "aim_players")
+    tog(pages.aim, "NPC desconhecido", "aim_npc")
+
+    sec(pages.aim, "Extras")
+    tog(pages.aim, "God Mode", "gm")
+
+    -- ESP
+    sec(pages.esp, "ESP Geral")
+    tog(pages.esp, "ESP Master", "esp_en")
+    tog(pages.esp, "Box", "esp_box")
+    tog(pages.esp, "Nome+Dist", "esp_nm")
+    sld(pages.esp, "Dist Max", "esp_max", 50, 800)
+    tog(pages.esp, "Jogadores", "esp_pl")
+    tog(pages.esp, "Guardas", "esp_gr")
+    tog(pages.esp, "Alvos reais", "esp_tg")
+    tog(pages.esp, "Iscas (Mr.X)", "esp_dc")
+    tog(pages.esp, "Civis/Staff", "esp_ci")
+    tog(pages.esp, "Night Light", "night")
+
+    -- FAC
+    sec(pages.fac, "Papeis (senhas)")
+    tog(pages.fac, "ESP Papeis", "fac_paper")
+    btn(pages.fac, "TP Papel mais proximo", function()
+        scan_fac()
+        local r = hrp()
+        local best, bd = nil, math.huge
+        for _, it in ipairs(Fac.papers) do
+            if it.part and it.part.Parent and r then
+                local d = (it.part.Position - r.Position).Magnitude
+                if d < bd then bd = d; best = it end
+            end
+        end
+        if best then
+            tp_part(best.part, 2.8)
+            task.wait(0.2)
+            for _, dd in ipairs(best.part:GetDescendants()) do
+                if dd:IsA("ProximityPrompt") then
+                    pcall(function() if fireproximityprompt then fireproximityprompt(dd) end end)
+                end
+            end
+            print("[Z] TP papel:", best.name)
+        end
+    end)
+    btn(pages.fac, "AUTO COLETAR papeis", function()
+        task.spawn(function()
+            scan_fac()
+            for _, it in ipairs(Fac.papers) do
+                if it.part and it.part.Parent then
+                    tp_part(it.part, 2.8)
+                    task.wait(0.2)
+                    for _, dd in ipairs(it.part:GetDescendants()) do
+                        if dd:IsA("ProximityPrompt") then
+                            pcall(function() if fireproximityprompt then fireproximityprompt(dd) end end)
+                        end
+                    end
+                    task.wait(0.2)
+                end
+            end
+        end)
+    end)
+
+    sec(pages.fac, "Lampadas (8 do cofre)")
+    tog(pages.fac, "ESP Lampadas (8)", "fac_lamp")
+    tog(pages.fac, "So apagadas", "lamp_unlit")
+    sld(pages.fac, "Max lampadas", "lamp_max", 1, 20)
+
+    sec(pages.fac, "Cofre")
+    tog(pages.fac, "ESP Cofre", "fac_vault")
+
+    sec(pages.fac, "Cameras")
+    tog(pages.fac, "ESP Cameras", "fac_cam")
+    tog(pages.fac, "Auto Destroy Cameras", "auto_cam")
+    btn(pages.fac, "Destruir Cameras Agora", function()
+        local n = destroy_cams_now()
+        print("[Z] cams destruidas:", n)
+    end)
+
+    sec(pages.fac, "TP Caminhao")
+    btn(pages.fac, "TP Caminhao (cabine exata)", function()
+        local ok, msg = tp_truck_seat()
+        print("[Z] TP truck:", ok, msg)
+    end)
+
+    -- LOJA
+    sec(pages.loja, "Loja (abre UI + compra)")
+    btn(pages.loja, "TP Caminhao (Loja)", function()
+        local ok, msg = tp_truck_seat()
+        print("[Z] TP truck:", ok, msg)
+    end)
+    btn(pages.loja, "Abrir Loja", function()
+        local ok = open_shop()
+        print("[Z] abrir loja:", ok)
+    end)
+    btn(pages.loja, "Scan Shop (debug)", function()
+        scan_shop_debug()
+    end)
+
+    sec(pages.loja, "Comprar")
+    btn(pages.loja, "Kit Medico", function()
+        local ok, msg = buy_item("kit")
+        print("[Z] buy kit:", ok, msg)
+    end)
+    btn(pages.loja, "Municao", function()
+        local ok, msg = buy_item("municao")
+        print("[Z] buy municao:", ok, msg)
+    end)
+    btn(pages.loja, "Bala/Bullet", function()
+        local ok, msg = buy_item("bullet")
+        print("[Z] buy bullet:", ok, msg)
+    end)
+    btn(pages.loja, "Armadura", function()
+        local ok, msg = buy_item("armor")
+        print("[Z] buy armor:", ok, msg)
+    end)
+    btn(pages.loja, "Arma", function()
+        local ok, msg = buy_item("arma")
+        print("[Z] buy arma:", ok, msg)
+    end)
+    btn(pages.loja, "Melhoria (upgrade)", function()
+        local ok, msg = buy_item("upgrade")
+        print("[Z] buy upgrade:", ok, msg)
+    end)
+    btn(pages.loja, "Cura (heal)", function()
+        local ok, msg = buy_item("heal")
+        print("[Z] buy heal:", ok, msg)
+    end)
+
+    -- MOV
+    sec(pages.mov, "Movimento")
+    tog(pages.mov, "Speed Bypass", "speed_en")
+    sld(pages.mov, "Velocidade alvo", "speed_max", 18, 40)
+    tog(pages.mov, "Noclip", "noclip")
+    tog(pages.mov, "Fly", "fly")
+    sld(pages.mov, "Fly Speed", "fly_spd", 20, 120)
+    tog(pages.mov, "Inf Jump", "inf_jump")
+
+    -- DIAG
+    sec(pages.diag, "Status")
+    local st = Instance.new("TextLabel", pages.diag)
+    st.Size = UDim2.new(1, -12, 0, 120); st.BackgroundColor3 = TC.bg
+    st.TextColor3 = TC.gd; st.Font = Enum.Font.Code; st.TextSize = 10
+    st.TextXAlignment = Enum.TextXAlignment.Left; st.TextYAlignment = Enum.TextYAlignment.Top
+    st.Text = "..."; st.BorderSizePixel = 0
+    local sts = Instance.new("UIStroke", st); sts.Color = TC.bd; sts.Thickness = 1
+    local pst = Instance.new("UIPadding", st); pst.PaddingLeft = UDim.new(0, 6); pst.PaddingTop = UDim.new(0, 6)
+
+    task.spawn(function()
+        while st.Parent do
+            task.wait(1.5)
+            st.Text = string.format(
+                "reg=%d fire=%d\npap=%d lamp=%d cofre=%d cam=%d\nspeed=%.0f rub=%d\naim=%s",
+                cnt(), fireStats.sent,
+                #Fac.papers, #Fac.lamps, #Fac.vaults, #Fac.cams,
+                Spd.cap, Spd.rub,
+                aim_t and aim_t.n or "-"
+            )
+        end
+    end)
+
+    btn(pages.diag, "Listar Prompts (debug)", function()
+        print("[Z] ==== PROMPTS ====")
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                n = n + 1
+                if n <= 50 then
+                    print(string.format("[Z] %s | obj=%s | act=%s | p=%s",
+                        d:GetFullName():sub(1, 45),
+                        tostring(d.ObjectText or ""):sub(1, 25),
+                        tostring(d.ActionText or ""):sub(1, 25),
+                        d.Parent and d.Parent.Name or "?"))
+                end
+            end
+        end
+        print("[Z] total prompts:", n)
+    end)
+
+    btn(pages.diag, "Reescanear Fabrica", function()
+        scan_fac()
+        print(string.format("[Z] fac: pap=%d lamp=%d cofre=%d cam=%d",
+            #Fac.papers, #Fac.lamps, #Fac.vaults, #Fac.cams))
+    end)
+
+    btn(pages.diag, "Resetar Layout", function()
+        cfg.pw = nil; cfg.ph = nil; cfg.px = nil; cfg.py = nil; scfg()
+        if UI.rl then UI.rl() end
+    end)
+
+    -- TABS
+    local tbs = {}
+    local function sel(id)
+        for tid, pg in pairs(pages) do pg.Visible = (tid == id) end
+        for tid, b in pairs(tbs) do
+            local on = (tid == id)
+            local bst = b:FindFirstChildOfClass("UIStroke")
+            b.BackgroundColor3 = on and TC.rw or TC.sb
+            if bst then bst.Color = on and TC.ac or TC.bd end
+            b.TextColor3 = on and TC.ac or TC.sub
+        end
+    end
+    for _, t in ipairs(tabs) do
+        local b = Instance.new("TextButton", tb)
+        b.Size = UDim2.new(0, 48, 0, 30)
+        b.BackgroundColor3 = TC.sb; b.Text = t.lb; b.TextColor3 = TC.sub
+        b.Font = Enum.Font.Code; b.TextSize = 8; b.BorderSizePixel = 0; b.AutoButtonColor = false
+        local bst = Instance.new("UIStroke", b); bst.Color = TC.bd; bst.Thickness = 1
+        b.MouseButton1Click:Connect(function() sel(t.id) end)
+        tbs[t.id] = b
+    end
+    sel("aim")
+
+    -- DRAG / CLOSE
+    local tp = UDim2.new(0, px, 0, py)
+    local function plc(pos)
+        p.Position = pos; sh.Position = pos + UDim2.new(0, 4, 0, 4)
+    end
+    local din, dx0, dy0, sx0, sy0 = nil, nil, nil, nil, nil
+    hd.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            if i.Target == cl or (i.Target and i.Target:IsDescendantOf(cl)) then return end
+            din = i; dx0, dy0 = i.Position.X, i.Position.Y; sx0, sy0 = tp.X.Offset, tp.Y.Offset
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then
+                    din = nil; cfg.px = tp.X.Offset; cfg.py = tp.Y.Offset; scfg()
+                end
+            end)
+        end
+    end)
+    U.InputChanged:Connect(function(i)
+        if i == din then
+            local vp, stt, sbb = sa()
+            local nx = math.clamp(sx0 + (i.Position.X - dx0), 0, math.max(0, vp.X - p.AbsoluteSize.X))
+            local ny = math.clamp(sy0 + (i.Position.Y - dy0), stt, math.max(stt, vp.Y - sbb - p.AbsoluteSize.Y))
+            tp = UDim2.new(0, nx, 0, ny); plc(tp)
+        end
+    end)
+
+    local function so(st)
+        cfg.open = st; p.Visible = st; sh.Visible = st
+        if st then plc(tp) end; scfg()
+    end
+    cl.MouseButton1Click:Connect(function() so(false) end)
+
+    UI.rl = function()
+        local vp, stt, sbb = sa()
+        local nw = math.min(vp.X - 20, 310)
+        local nh = math.min(vp.Y - stt - sbb - 24, 580)
+        local nx = vp.X - nw - 8
+        local ny = stt + math.floor((vp.Y - stt - sbb - nh) / 2)
+        p.Size = UDim2.new(0, nw, 0, nh); sh.Size = UDim2.new(0, nw, 0, nh)
+        tp = UDim2.new(0, nx, 0, ny); plc(tp)
+    end
+
+    if cfg.open then p.Visible = true; sh.Visible = true; plc(tp) else sh.Visible = false end
+    UI.tog = function() so(not cfg.open) end
+end
+
+local function bfab()
+    local g = Instance.new("ScreenGui")
+    g.Name = "ZFB"; g.ResetOnSpawn = false; g.IgnoreGuiInset = true
+    g.DisplayOrder = 15; g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    g.Parent = hui()
+
+    local sh = Instance.new("Frame", g)
+    sh.Size = UDim2.new(0, cfg.fbs, 0, cfg.fbs); sh.AnchorPoint = Vector2.new(0.5, 0.5)
+    sh.Position = UDim2.new(cfg.fbx, 3, cfg.fby, 3)
+    sh.BackgroundColor3 = Color3.new(0, 0, 0); sh.BackgroundTransparency = 0.4; sh.BorderSizePixel = 0
+
+    local fb = Instance.new("TextButton", g)
+    fb.Size = UDim2.new(0, cfg.fbs, 0, cfg.fbs); fb.AnchorPoint = Vector2.new(0.5, 0.5)
+    fb.Position = UDim2.new(cfg.fbx, 0, cfg.fby, 0)
+    fb.BackgroundColor3 = TC.bg; fb.Text = "Z"; fb.TextColor3 = TC.ac
+    fb.Font = Enum.Font.Code; fb.TextSize = 22; fb.BorderSizePixel = 0; fb.AutoButtonColor = false
+    local fst = Instance.new("UIStroke", fb); fst.Color = TC.ac; fst.Thickness = 2
+
+    local din, ds, sp, mv = nil, nil, nil, false
+    fb.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            din = i; ds = i.Position; sp = fb.Position; mv = false
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then
+                    din = nil
+                    if not mv then
+                        if UI.tog then UI.tog() end
+                    else
+                        cfg.fbx = fb.Position.X.Scale; cfg.fby = fb.Position.Y.Scale
+                        sh.Position = UDim2.new(cfg.fbx, 3, cfg.fby, 3); scfg()
+                    end
+                end
+            end)
+        end
+    end)
+    U.InputChanged:Connect(function(i)
+        if i == din then
+            local d = i.Position - ds
+            if d.Magnitude > 10 then mv = true end
+            if mv then
+                local vp, stt, sbb = sa()
+                local hf = cfg.fbs / 2
+                local nx = math.clamp(sp.X.Scale * vp.X + d.X, hf + 4, vp.X - hf - 4)
+                local ny = math.clamp(sp.Y.Scale * vp.Y + d.Y, stt + hf, vp.Y - sbb - hf)
+                fb.Position = UDim2.new(nx / vp.X, 0, ny / vp.Y, 0)
+                sh.Position = UDim2.new(nx / vp.X, 3, ny / vp.Y, 3)
+            end
+        end
+    end)
+end
+
+U.InputBegan:Connect(function(i, gp)
+    if gp then return end
+    if i.KeyCode == Enum.KeyCode.RightShift then
+        if UI.tog then UI.tog() end
+    end
+end)
+
+bui()
+bfab()
+
+getgenv().Zimo = {
+    version = V, cfg = cfg, save = scfg,
+    Reg = { e = Reg.e, k = Reg.k, all = all, kind = by_kind, count = cnt, del = Reg.del, scan = scan_reg },
+    Fac = Fac, scan_fac = scan_fac,
+    tp_part = tp_part, tp_truck = tp_truck_seat, find_truck = find_truck,
+    fire = fire, destroy_cams = destroy_cams_now,
+    open_shop = open_shop, buy_item = buy_item, click_kw = click_kw,
+    UI = UI, Spd = Spd,
+}
+
+print("[ZIMO " .. V .. "] carregado · aim_players=" .. tostring(cfg.aim_players)
+    .. " auto_eq=" .. tostring(cfg.auto_eq) .. " aim_af=" .. tostring(cfg.aim_af)
+    .. " pap=" .. #Fac.papers .. " lamp=" .. #Fac.lamps .. " cam=" .. #Fac.cams)# Simulator-silent-
